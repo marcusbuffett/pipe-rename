@@ -4,7 +4,7 @@ use clap::Parser;
 use anyhow::{bail, Context};
 use dialoguer::Select;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fmt::{Display, Formatter};
 use std::fs;
@@ -193,7 +193,8 @@ fn has_duplicate_renames(replacements: &[Rename]) -> Result<(), RenamerError> {
     let mut set = HashSet::new();
 
     for item in replacements {
-        if !set.insert(item.new.clone()) {
+        let key = make_absolute(&item.new).unwrap_or_else(|_| item.new.clone());
+        if !set.insert(key) {
             return Err(RenamerError::DuplicateOutput);
         }
     }
@@ -332,16 +333,36 @@ fn open_editor(
     Ok(changes)
 }
 
+fn path_exists(path: &Path) -> bool {
+    // Use symlink_metadata so broken symlinks at a destination are also
+    // detected as existing entries that would be overwritten.
+    fs::symlink_metadata(path).is_ok()
+}
+
+fn find_overwriting_renames(replacements: &[Rename]) -> anyhow::Result<Vec<&Rename>> {
+    let source_paths: HashSet<PathBuf> = replacements
+        .iter()
+        .map(|r| make_absolute(&r.original))
+        .collect::<anyhow::Result<_>>()?;
+
+    let mut overwrites = Vec::new();
+    for replacement in replacements {
+        let dest = make_absolute(&replacement.new)?;
+        if path_exists(&replacement.new) && !source_paths.contains(&dest) {
+            overwrites.push(replacement);
+        }
+    }
+
+    Ok(overwrites)
+}
+
 fn check_for_existing_files(replacements: &[Rename], force: bool) -> anyhow::Result<()> {
     // Skip check if forcing renames.
     if force {
         return Ok(());
     }
 
-    let replacements_over_existing_files: Vec<_> = replacements
-        .iter()
-        .filter(|replacement| Path::new(&replacement.new).exists())
-        .collect();
+    let replacements_over_existing_files = find_overwriting_renames(replacements)?;
     if !replacements_over_existing_files.is_empty() {
         println!("The following replacements overwrite existing files:");
         for replacement in &replacements_over_existing_files {
@@ -402,12 +423,139 @@ fn print_replacements(replacements: &Vec<Rename>, pretty: bool) {
     println!();
 }
 
+fn make_temp_path(
+    original: &Path,
+    reserved: &mut HashSet<PathBuf>,
+    counter: &mut usize,
+) -> anyhow::Result<PathBuf> {
+    let dir = match original.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let pid = std::process::id();
+    loop {
+        let candidate = dir.join(format!(".renamer-tmp-{pid}-{}", *counter));
+        *counter += 1;
+        let abs_candidate = make_absolute(&candidate)?;
+        if !path_exists(&candidate) && reserved.insert(abs_candidate) {
+            return Ok(candidate);
+        }
+    }
+}
+
+/// Order renames so chained moves vacate destinations before they are written,
+/// and break cycles using a temporary path in the same directory.
+fn plan_renames(replacements: &[Rename]) -> anyhow::Result<Vec<Rename>> {
+    let n = replacements.len();
+    let mut keys = Vec::with_capacity(n);
+    let mut src_to_idx = HashMap::with_capacity(n);
+    let mut seen_dst = HashSet::with_capacity(n);
+    let mut reserved_paths = HashSet::with_capacity(n * 2);
+
+    for (i, r) in replacements.iter().enumerate() {
+        let src = make_absolute(&r.original)?;
+        let dst = make_absolute(&r.new)?;
+        if src == dst {
+            keys.push(None);
+            continue;
+        }
+        if src_to_idx.insert(src.clone(), i).is_some() {
+            bail!(
+                "Duplicate source path in rename plan: {}",
+                r.original.display()
+            );
+        }
+        if !seen_dst.insert(dst.clone()) {
+            bail!(
+                "Duplicate destination path in rename plan: {}",
+                r.new.display()
+            );
+        }
+        reserved_paths.insert(src);
+        reserved_paths.insert(dst.clone());
+        keys.push(Some(dst));
+    }
+
+    // `dep[i] = Some(j)` means rename `j` vacates `replacements[i].new`,
+    // so `j` must run before `i`.
+    let dep: Vec<Option<usize>> = keys
+        .iter()
+        .map(|dst| dst.as_ref().and_then(|d| src_to_idx.get(d).copied()))
+        .collect();
+
+    // Reverse lookup: `pred[j] = Some(i)` means `i` moves into `j`'s original path.
+    let mut pred: Vec<Option<usize>> = vec![None; n];
+    for (i, d) in dep.iter().enumerate() {
+        if let Some(j) = *d {
+            pred[j] = Some(i);
+        }
+    }
+
+    let mut visited = vec![false; n];
+    let mut plan = Vec::with_capacity(n);
+
+    // 1. Emit all chains starting from sinks (renames with no dependency).
+    for start in 0..n {
+        if keys[start].is_none() || dep[start].is_some() {
+            continue;
+        }
+        let mut cur = Some(start);
+        while let Some(idx) = cur {
+            if visited[idx] {
+                break;
+            }
+            visited[idx] = true;
+            plan.push(replacements[idx].clone());
+            cur = pred[idx];
+        }
+    }
+
+    // 2. Any unvisited non-noop rename belongs to a cycle.
+    //    Break each cycle via a temporary path in the same directory as the cycle start.
+    let mut temp_counter = 0usize;
+    for start in 0..n {
+        if keys[start].is_none() || visited[start] {
+            continue;
+        }
+        let start_rename = &replacements[start];
+        let temp_path = make_temp_path(
+            &start_rename.original,
+            &mut reserved_paths,
+            &mut temp_counter,
+        )?;
+
+        plan.push(Rename {
+            original: start_rename.original.clone(),
+            new: temp_path.clone(),
+        });
+        visited[start] = true;
+
+        let mut cur = pred[start];
+        while let Some(idx) = cur {
+            if idx == start {
+                break;
+            }
+            visited[idx] = true;
+            plan.push(replacements[idx].clone());
+            cur = pred[idx];
+        }
+
+        plan.push(Rename {
+            original: temp_path,
+            new: start_rename.new.clone(),
+        });
+    }
+
+    Ok(plan)
+}
+
 fn execute_renames(
-    replacements: &Vec<Rename>,
+    replacements: &[Rename],
     rename_command: Option<String>,
     parents: bool,
 ) -> anyhow::Result<()> {
-    for replacement in replacements {
+    let planned = plan_renames(replacements)?;
+    for replacement in &planned {
         if let Some(ref cmd) = rename_command {
             let cmd_parsed = shell_words::split(cmd)
                 .expect("failed to parse command line flags in rename command");
@@ -471,11 +619,11 @@ impl Display for MenuItem {
     }
 }
 
-fn make_absolute(path: PathBuf) -> anyhow::Result<PathBuf> {
+fn make_absolute(path: &Path) -> anyhow::Result<PathBuf> {
     if path.is_relative() {
         Ok(std::env::current_dir()?.join(path))
     } else {
-        Ok(path)
+        Ok(path.to_path_buf())
     }
 }
 
@@ -484,8 +632,8 @@ fn write_undo_renames(backup_file: PathBuf, replacements: Vec<Rename>) -> anyhow
         .into_iter()
         .map(|r| {
             // Make paths absolute to that undo does not depend on CWD.
-            let original = make_absolute(r.original)?;
-            let new = make_absolute(r.new)?;
+            let original = make_absolute(&r.original)?;
+            let new = make_absolute(&r.new)?;
 
             Ok(Rename {
                 // Swap original and new to get undo replacements.
@@ -549,15 +697,14 @@ fn main() -> anyhow::Result<()> {
         let replacements = find_renames(&input_files, &new_files)?;
         println!();
 
+        if !opts.quiet {
+            print_replacements(&replacements, opts.pretty_diff);
+        }
+
         let check_existing = check_for_existing_files(&replacements, opts.force);
 
         let menu_options = match check_existing {
-            Ok(()) => {
-                if !opts.quiet {
-                    print_replacements(&replacements, opts.pretty_diff);
-                }
-                vec![MenuItem::Yes, MenuItem::No, MenuItem::Edit, MenuItem::Reset]
-            }
+            Ok(()) => vec![MenuItem::Yes, MenuItem::No, MenuItem::Edit, MenuItem::Reset],
             e @ Err(_) if opts.assume_yes => return e,
             Err(_) => vec![MenuItem::Edit, MenuItem::Yes, MenuItem::No, MenuItem::Reset],
         };
@@ -578,4 +725,142 @@ fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_renames_orders_chain_from_sink() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let p = |name: &str| dir.path().join(name);
+
+        let renames = vec![
+            Rename {
+                original: p("BCD"),
+                new: p("ABC"),
+            },
+            Rename {
+                original: p("ABC"),
+                new: p("ABC1"),
+            },
+        ];
+
+        let plan = plan_renames(&renames)?;
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].original, p("ABC"));
+        assert_eq!(plan[0].new, p("ABC1"));
+        assert_eq!(plan[1].original, p("BCD"));
+        assert_eq!(plan[1].new, p("ABC"));
+        Ok(())
+    }
+
+    #[test]
+    fn plan_renames_breaks_two_cycle_with_temp() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let p = |name: &str| dir.path().join(name);
+
+        let renames = vec![
+            Rename {
+                original: p("A"),
+                new: p("B"),
+            },
+            Rename {
+                original: p("B"),
+                new: p("A"),
+            },
+        ];
+
+        let plan = plan_renames(&renames)?;
+        assert_eq!(plan.len(), 3);
+        let temp = &plan[0].new;
+        assert_eq!(temp.parent(), Some(dir.path()));
+        assert_eq!(plan[0].original, p("A"));
+        assert_eq!(plan[1].original, p("B"));
+        assert_eq!(plan[1].new, p("A"));
+        assert_eq!(plan[2].original, *temp);
+        assert_eq!(plan[2].new, p("B"));
+        Ok(())
+    }
+
+    #[test]
+    fn plan_renames_handles_mixed_chain_and_cycle() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let p = |name: &str| dir.path().join(name);
+
+        let renames = vec![
+            Rename {
+                original: p("1"),
+                new: p("2"),
+            },
+            Rename {
+                original: p("A"),
+                new: p("B"),
+            },
+            Rename {
+                original: p("2"),
+                new: p("3"),
+            },
+            Rename {
+                original: p("B"),
+                new: p("A"),
+            },
+        ];
+
+        let plan = plan_renames(&renames)?;
+        // 2 steps for the chain (2->3, 1->2) + 3 steps for the cycle (A->tmp, B->A, tmp->B).
+        assert_eq!(plan.len(), 5);
+        assert_eq!(plan[0].original, p("2"));
+        assert_eq!(plan[0].new, p("3"));
+        assert_eq!(plan[1].original, p("1"));
+        assert_eq!(plan[1].new, p("2"));
+        Ok(())
+    }
+
+    #[test]
+    fn plan_renames_rejects_duplicate_destination() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let p = |name: &str| dir.path().join(name);
+
+        let renames = vec![
+            Rename {
+                original: p("A"),
+                new: p("C"),
+            },
+            Rename {
+                original: p("B"),
+                new: p("C"),
+            },
+        ];
+
+        assert!(plan_renames(&renames).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn find_overwriting_renames_ignores_freed_sources() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let p = |name: &str| dir.path().join(name);
+        fs::write(p("1"), "one")?;
+        fs::write(p("2"), "two")?;
+        fs::write(p("3"), "three")?;
+
+        let renames = vec![
+            Rename {
+                original: p("1"),
+                new: p("2"),
+            },
+            Rename {
+                original: p("2"),
+                new: p("3"),
+            },
+        ];
+
+        let overwrites = find_overwriting_renames(&renames)?;
+        assert_eq!(overwrites.len(), 1);
+        assert_eq!(overwrites[0].original, p("2"));
+        assert_eq!(overwrites[0].new, p("3"));
+        Ok(())
+    }
 }

@@ -49,18 +49,23 @@ fn test_duplicate_output() -> anyhow::Result<()> {
 }
 
 #[test]
-fn test_rename() -> anyhow::Result<()> {
+fn test_rename_overwrite() -> anyhow::Result<()> {
     let mut test_case = TestCase::new()?;
     test_case.replace("1", "2")?;
-    test_case.replace("2", "3")?;
+    // Create an unrelated existing destination file so `1 -> 2` genuinely overwrites it.
+    let dest = test_case.replacements()?[0].clone();
+    std::fs::write(&dest, "existing")?;
 
     let assert = test_case.run()?;
     assert
         .failure()
         .stderr("Error: Refusing to overwrite existing files.\n");
 
-    // TODO: assert stdout
-    // TODO: assert that nothing has been renamed
+    assert_eq!(
+        std::fs::read_to_string(test_case.input()?[0].as_str())?,
+        "1"
+    );
+    assert_eq!(std::fs::read_to_string(&dest)?, "existing");
 
     Ok(())
 }
